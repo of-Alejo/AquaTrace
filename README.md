@@ -1,6 +1,6 @@
 # AquaTrace: Nodo de Adquisición y Emuladores de Sensores
 
-Este repositorio contiene el firmware para el nodo principal (Boya) y dos emuladores de hardware en ESP32, diseñados para simular y procesar variables fisicoquímicas del agua (Oxígeno Disuelto y Turbidez) sin requerir los sensores industriales físicos durante la fase de desarrollo.
+Este repositorio contiene el firmware para el nodo principal (Boya) implementado con FreeRTOS y dos emuladores de hardware en ESP32, diseñados para simular y procesar variables fisicoquímicas del agua (Oxígeno Disuelto y Turbidez) sin requerir los sensores industriales físicos durante la fase de desarrollo.
 
 El ecosistema está construido bajo una arquitectura cooperativa no bloqueante en C++ (framework Arduino / FreeRTOS), utilizando temporización basada en `millis()` y colas/tareas en segundo plano para garantizar una adquisición continua en tiempo real.
 

@@ -1,183 +1,152 @@
-
-// Coordina las mediciones de AquaTrace y solicita su transmisión sin bloquear el ciclo principal.
+// Coordina las mediciones de AquaTrace y solicita su transmisión mediante FreeRTOS sin bloquear el sistema.
 
 #include <Arduino.h>
 #include <math.h>
 
-#include "Configuracion.h"
-#include "Medicion.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/task.h"
 
-#include "SensorPH.h"
-#include "SensorTemperatura.h"
-#include "SensorOxigeno.h"
-#include "SensorTurbidez.h"
-#include "SensorGPS.h"
-#include "SensorRTC.h"
-#include "Transmision.h"
+#include "Config.h"
+#include "Measurement.h"
+
+#include "PhSensor.h"
+#include "TemperatureSensor.h"
+#include "ODSensor.h"
+#include "TurbiditySensor.h"
+#include "GpsSensor.h"
+#include "RtcSensor.h"
+#include "Transmission.h"
 
 // ==========================================
 // VARIABLE GLOBAL DE MEDICIÓN
 // ==========================================
 
-Medicion medicion;
+static Measurement g_stMeasurement;
 
 // ==========================================
-// CONFIGURACIÓN INICIAL
+// IMPRIMIR VALOR NUMÉRICO O NULL
 // ==========================================
 
-void setup() {
-
-    Serial.begin(BAUD_CONSOLA);
-    delay(500);
-
-    // Inicializar sensores.
-    iniciarPH();
-    iniciarTemperatura();
-    iniciarOxigeno();
-    iniciarTurbidez();
-    iniciarGPS();
-    iniciarRTC();
-
-    // Iniciar transmisión en segundo plano.
-    iniciarTransmision();
-}
-
-// ==========================================
-// MOSTRAR VALOR NUMÉRICO O NULL
-// ==========================================
-
-void imprimirValor(const char* nombre, float valor) {
-
-    Serial.print(nombre);
+static void vPrintValue(const char* pcName, float fValue) {
+    Serial.print(pcName);
     Serial.print(":");
 
-    if (isfinite(valor)) {
-        Serial.println(valor, 2);
+    if (isfinite(fValue)) {
+        Serial.println(fValue, 2);
     } else {
         Serial.println("null");
     }
 }
 
 // ==========================================
-// BUCLE PRINCIPAL
+// TAREAS FREERTOS
 // ==========================================
 
-void loop() {
+/**
+ * @brief Tarea asíncrona para decodificación continua de tramas GPS.
+ */
+static void vTaskGpsProcess(void* pvParameters) {
+    (void)pvParameters;
 
-    static unsigned long ultimaLectura = 0;
+    for (;;) {
+        vProcessGps();
+        vTaskDelay(pdMS_TO_TICKS(5)); // Cede tiempo de CPU para procesar buffer GPS sin saturar
+    }
+}
 
-    // Procesar continuamente datos GPS.
-    procesarGPS();
+/**
+ * @brief Tarea periódica de adquisición de sensores e impresión serial.
+ */
+static void vTaskSensorSampling(void* pvParameters) {
+    (void)pvParameters;
 
-    // Lectura de sensores cada 2 segundos.
-    if (millis() - ultimaLectura >= INTERVALO_LECTURA_MS) {
+    TickType_t xLastWakeTime = xTaskGetTickCount();
+    const TickType_t xFrequency = pdMS_TO_TICKS(READ_INTERVAL_MS);
 
-        ultimaLectura = millis();
+    for (;;) {
+        vTaskDelayUntil(&xLastWakeTime, xFrequency);
 
         // ----------------------------------
         // FECHA Y HORA DESDE RTC
         // ----------------------------------
+        g_stMeasurement.bIsDateTimeValid = bGetRtcDateTime(
+            g_stMeasurement.acDateTime,
+            sizeof(g_stMeasurement.acDateTime)
+        );
 
-        medicion.fechaHoraValida =
-            obtenerFechaHoraRTC(
-                medicion.fechaHora,
-                sizeof(medicion.fechaHora)
-            );
-
-        if (!medicion.fechaHoraValida) {
-            medicion.fechaHora[0] = '\0';
+        if (!g_stMeasurement.bIsDateTimeValid) {
+            g_stMeasurement.acDateTime[0] = '\0';
         }
 
         // ----------------------------------
         // SENSOR DE pH
         // ----------------------------------
-
-        medicion.ph = leerPH();
+        g_stMeasurement.fPh = fReadPh();
 
         // ----------------------------------
         // SENSOR DE TEMPERATURA
         // ----------------------------------
+        g_stMeasurement.bIsTemperatureValid = bReadTemperature(g_stMeasurement.fTemperatureC);
 
-        medicion.temperaturaValida =
-            leerTemperatura(medicion.temperaturaC);
-
-        if (!medicion.temperaturaValida) {
-            medicion.temperaturaC = NAN;
+        if (!g_stMeasurement.bIsTemperatureValid) {
+            g_stMeasurement.fTemperatureC = NAN;
         }
 
         // ----------------------------------
         // SENSOR DE OXÍGENO DISUELTO
         // ----------------------------------
-
-        medicion.oxigenoPpm = leerOxigenoPpm();
+        g_stMeasurement.fOxygenPpm = fReadOxygenPpm();
 
         // ----------------------------------
         // SENSOR DE TURBIDEZ
         // ----------------------------------
+        g_stMeasurement.bIsTurbidityValid = bReadTurbidity(g_stMeasurement.fTurbidityNtu);
 
-        medicion.turbidezValida =
-            leerTurbidez(medicion.turbidezNTU);
-
-        if (!medicion.turbidezValida) {
-            medicion.turbidezNTU = NAN;
+        if (!g_stMeasurement.bIsTurbidityValid) {
+            g_stMeasurement.fTurbidityNtu = NAN;
         }
 
         // ----------------------------------
         // GPS: LATITUD Y LONGITUD
         // ----------------------------------
+        g_stMeasurement.bIsGpsValid = bGetGpsCoordinates(
+            g_stMeasurement.dLatitude,
+            g_stMeasurement.dLongitude
+        );
 
-        medicion.gpsValido =
-            obtenerCoordenadas(
-                medicion.latitud,
-                medicion.longitud
-            );
-
-        if (!medicion.gpsValido) {
-            medicion.latitud = NAN;
-            medicion.longitud = NAN;
+        if (!g_stMeasurement.bIsGpsValid) {
+            g_stMeasurement.dLatitude = NAN;
+            g_stMeasurement.dLongitude = NAN;
         }
 
         // ==================================
         // MOSTRAR MEDICIONES EN SERIAL
         // ==================================
-
         Serial.print("ID:");
-        Serial.println(ID_BOYA);
+        Serial.println(ID_NODE);
 
         Serial.print("FechaHora:");
-
-        if (medicion.fechaHoraValida) {
-            Serial.println(medicion.fechaHora);
+        if (g_stMeasurement.bIsDateTimeValid) {
+            Serial.println(g_stMeasurement.acDateTime);
         } else {
             Serial.println("null");
         }
 
-        imprimirValor("Ph", medicion.ph);
-
-        imprimirValor("Temp", medicion.temperaturaC);
-
-        imprimirValor(
-            "OxigenoDisuelto",
-            medicion.oxigenoPpm
-        );
-
-        imprimirValor(
-            "Turbidez",
-            medicion.turbidezNTU
-        );
+        vPrintValue("Ph", g_stMeasurement.fPh);
+        vPrintValue("Temp", g_stMeasurement.fTemperatureC);
+        vPrintValue("OxigenoDisuelto", g_stMeasurement.fOxygenPpm);
+        vPrintValue("Turbidez", g_stMeasurement.fTurbidityNtu);
 
         Serial.print("Latitud:");
-
-        if (medicion.gpsValido) {
-            Serial.println(medicion.latitud, 6);
+        if (g_stMeasurement.bIsGpsValid) {
+            Serial.println(g_stMeasurement.dLatitude, 6);
         } else {
             Serial.println("null");
         }
 
         Serial.print("Longitud:");
-
-        if (medicion.gpsValido) {
-            Serial.println(medicion.longitud, 6);
+        if (g_stMeasurement.bIsGpsValid) {
+            Serial.println(g_stMeasurement.dLongitude, 6);
         } else {
             Serial.println("null");
         }
@@ -185,13 +154,11 @@ void loop() {
         // ==================================
         // SOLICITAR TRANSMISIÓN
         // ==================================
+        bSendMeasurement(g_stMeasurement);
 
-        enviarMedicion(medicion);
-
-        // Mostrar estado de conexión.
+        // Mostrar estado de conexión
         Serial.print("TX:");
-
-        if (transmisionConectada()) {
+        if (bIsTransmissionConnected()) {
             Serial.println("conectado");
         } else {
             Serial.println("sin conexion");
@@ -199,4 +166,53 @@ void loop() {
 
         Serial.println("............................................");
     }
+}
+
+// ==========================================
+// CONFIGURACIÓN INICIAL
+// ==========================================
+
+void setup() {
+    Serial.begin(BAUD_CONSOLE);
+    vTaskDelay(pdMS_TO_TICKS(500)); // Espera no bloqueante para inicialización serie
+
+    // Inicializar sensores y periféricos
+    vInitPh();
+    vInitTemperature();
+    vInitOxygen();
+    vInitTurbidity();
+    vInitGps();
+    bInitRtc();
+
+    // Iniciar módulo de transmisión
+    vInitTransmission();
+
+    // Crear tarea asíncrona para GPS
+    xTaskCreate(
+        vTaskGpsProcess,
+        "TaskGpsProcess",
+        2048,
+        NULL,
+        1,
+        NULL
+    );
+
+    // Crear tarea periódica para muestreo de sensores
+    xTaskCreate(
+        vTaskSensorSampling,
+        "TaskSensorSampling",
+        4096,
+        NULL,
+        2,
+        NULL
+    );
+}
+
+// ==========================================
+// BUCLE PRINCIPAL
+// ==========================================
+
+void loop() {
+    // Ceder el procesador a las tareas de FreeRTOS
+    vTaskDelay(pdMS_TO_TICKS(1000));
 }
