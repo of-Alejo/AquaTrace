@@ -1,95 +1,129 @@
-# AquaTrace: Nodo de Adquisición y Emuladores de Sensores
+# AquaTrace — Firmware del Nodo Principal (ESP32)
 
-Este repositorio contiene el firmware para el nodo principal (Boya) implementado con FreeRTOS y dos emuladores de hardware en ESP32, diseñados para simular y procesar variables fisicoquímicas del agua (Oxígeno Disuelto y Turbidez) sin requerir los sensores industriales físicos durante la fase de desarrollo.
-
-El ecosistema está construido bajo una arquitectura cooperativa no bloqueante en C++ (framework Arduino / FreeRTOS), utilizando temporización basada en `millis()` y colas/tareas en segundo plano para garantizar una adquisición continua en tiempo real.
+Este repositorio contiene el firmware principal del nodo de adquisición **AquaTrace**, desarrollado en C++ sobre la plataforma **PlatformIO** (VS Code) utilizando el framework **Arduino** y el sistema operativo en tiempo real **FreeRTOS** para la placa **DOIT ESP32 DEVKIT V1** (`esp32doit-devkit-v1`).
 
 ---
 
-## 🏗️ Arquitectura del Sistema
+## 🏗️ Arquitectura de Software
 
-El sistema distribuido está integrado por tres microcontroladores principales:
+El sistema está diseñado bajo una arquitectura multitarea determinista y no bloqueante apoyada en FreeRTOS:
 
-1. **Nodo Principal (Boya):** Concentrador y orquestador que lee todos los sensores físicos/emulados, georreferencia los datos y los empaqueta para su transmisión.
-2. **Emulador OD:** ESP32 que simula el sensor analógico de Oxígeno Disuelto DFRobot SEN0237-A.
-3. **Emulador Turbidez:** ESP32/ESP32-CAM que simula el sensor digital Modbus-RTU SEN0710.
+```
+                      +-----------------------------+
+                      |   vTaskGpsProcess (Prio 1)  |
+                      | Decodificación asíncrona    |
+                      +--------------+--------------+
+                                     |
+                                     v
+                      +-----------------------------+
+                      | vTaskSensorSampling (Prio 2)|
+                      | Adquisición cada 2000 ms    |
+                      +--------------+--------------+
+                                     |
+                       ¿Envío de trama exitoso?
+                                     |
+                    +----------------+----------------+
+                    |                                 |
+                  [ Sí ]                            [ No ]
+                    |                                 |
+                    v                                 v
+   +---------------------------------+  +----------------------------+
+   |  Transmisión activa en línea    |  | Almacenamiento local       |
+   |  (Si hay cola pendiente, envía  |  | LittleFS Flash binario     |
+   |   lote de 3 registros/ciclo)    |  | (`/pending_measurements`)  |
+   +---------------------------------+  +----------------------------+
+```
 
----
-
-## 1. Nodo Principal (Boya)
-
-Actúa como el centro de adquisición de datos físicoquímicos y espacio-temporales.
-
-### 📌 Mapeo Completo de Pines (Pinout Boya)
-
-| Periférico / Sensor | Tipo de Interfaz | Pin ESP32 (Boya) | Descripción / Protocolo |
-| :--- | :--- | :--- | :--- |
-| **Sensor de pH (PH-4502C)** | Entrada Analógica | `GPIO 34` | ADC1 (12 bits, atenuación 11 dB) con lectura promediada. |
-| **Sensor de Temperatura (DS18B20)** | Bus Digital | `GPIO 4` | Bus 1-Wire no bloqueante. |
-| **GPS (NEO-6M / M8N)** | Serie Hardware | `GPIO 25` (RX2) <br> `GPIO 26` (TX2) | UART2 a 9600 baudios. Procesa tramas NMEA en segundo plano. |
-| **Oxígeno Disuelto (SEN0237-A / Emulador)** | Entrada Analógica | `GPIO 35` | ADC1 (12 bits, atenuación 11 dB). Voltaje de 0.0V a 3.3V. |
-| **Turbidez (SEN0710 / Emulador)** | Serie / Modbus RTU | `GPIO 16` (RX1) <br> `GPIO 17` (TX1) <br> `GPIO 27` (DE/RE) | UART1 a 9600 baudios (8N1). Pin 27 para control de flujo RS485. |
-| **RTC (DS1302)** | ThreeWire | Pines RTC DAT, CLK, RST | Mantiene fecha y hora local (Zona -05:00 Colombia) como respaldo del GPS. |
-| **Consola Serial / Debug** | Serie USB | `GPIO 1` (TX0) <br> `GPIO 3` (RX0) | Monitor Serie a 115200 baudios. |
-
-### ⚙️ Funcionamiento
-* **Muestreo:** Lee los sensores cada 2 segundos (`INTERVALO_LECTURA_MS = 2000`).
-* **Concurrencia:** La lectura del GPS y la transmisión vía WiFi/HTTP o LoRa se ejecutan en segundo plano (vía FreeRTOS/queues) para evitar bloquear el ciclo de adquisición.
-* **Resiliencia:** Maneja estados `NAN` / `null` en caso de fallos de sensor o falta de fijación GPS.
-
----
-
-## 2. Emulador de Oxígeno Disuelto (SEN0237-A)
-
-Simula la respuesta galvánica/óptica del sensor analógico SEN0237-A mediante el DAC del ESP32.
-
-* **Funcionamiento:** Calcula el valor de OD (mg/L) mediante una caminata aleatoria (*Random Walk*) y lo convierte a milivoltios respetando la curva de saturación por temperatura (35 mV/°C). Escribe el código equivalente en el DAC.
-* **Conexión:**
-  * `GPIO 25` (DAC1) Emulador ➔ `GPIO 35` (ADC) Boya.
-  * `GND` Emulador ➔ `GND` Boya *(Masa común obligatoria)*.
-* **Baudrate Consola:** 115200 baudios.
+### Tareas FreeRTOS (`src/main.cpp`)
+* **`vTaskGpsProcess` (Prioridad 1, Stack: 2048 bytes):** Tarea asíncrona de alta frecuencia que procesa el búfer del puerto serie del GPS ($5\text{ ms}$ de intervalo cediendo CPU) para evitar pérdida de tramas NMEA.
+* **`vTaskSensorSampling` (Prioridad 2, Stack: 4096 bytes):** Tarea periódica ejecutada cada $2000\text{ ms}$ (`READ_INTERVAL_MS`) encargada de realizar el muestreo de sensores, empaquetar la estructura `Measurement`, gestionar la impresión en consola y controlar la lógica *Store-and-Forward*.
 
 ---
 
-## 3. Emulador de Turbidez (SEN0710)
-
-Simula la interfaz digital del sensor fotométrico de turbidez actuando como Esclavo Modbus-RTU (ID 1).
-
-* **Funcionamiento:** Escucha solicitudes Modbus (Function Code `0x03`, Registro `0x0000`), empaqueta la turbidez simulada (NTU) y responde calculando el CRC16 Modbus en tiempo real.
-* **Conexión Directa (Pruebas de Escritorio sin MAX485):**
-  * `GPIO 17` (TX) Emulador ➔ `GPIO 16` (RX1) Boya.
-  * `GPIO 16` (RX) Emulador ➔ `GPIO 17` (TX1) Boya.
-  * `GND` Emulador ➔ `GND` Boya.
-  * *Nota:* En conexión directa TTL (3.3V), el pin `GPIO 27` (DE/RE) de la boya se deja flotante.
-* **Comandos de Consola (115200 baudios):**
-  * `s`: Simula un vertimiento inyectando un pico instantáneo de turbidez.
-  * `l`: Habilita el registro detallado (*log*) de tramas Modbus RX/TX.
-
----
-
-## 🔗 Diagrama de Interconexión en Mesa (Sin Módulos Extra)
+## 📂 Estructura del Proyecto
 
 ```text
-  +-----------------------+              +-----------------------+
-  |   ESP32 (EMULADOR OD) |              |      ESP32 (BOYA)     |
-  |                       |              |                       |
-  |  GPIO 25 (DAC) -------+------------->| GPIO 35 (PIN_OD)      |
-  |  GND -----------------+------------->| GND                   |
-  +-----------------------+              |                       |
-                                         | GPIO 34 (PIN_PH)      |
-  +-----------------------+              | GPIO 4  (PIN_TEMP)    |
-  | ESP32 (EMUL. TURBIDEZ)|              |                       |
-  |                       |              | GPIO 25 (GPS RX2)     |
-  |  GPIO 17 (TX) --------+------------->| GPIO 16 (MODBUS RX1)  |
-  |  GPIO 16 (RX) <-------+--------------| GPIO 17 (MODBUS TX1)  |
-  |  GND -----------------+------------->| GPIO 26 (GPS TX2)     |
-  +-----------------------+              | GPIO 27 (RS485 DE/RE) |
-                                         +-----------------------+
+AquaTrace/
+├── platformio.ini         # Configuración de entorno, placa, dependencias y baudrate
+├── include/               # Archivos de cabecera (.h)
+│   ├── Config.h           # Pines GPIO, velocidades baudios y parámetros de calibración
+│   ├── Measurement.h      # Estructura de datos unificada del nodo
+│   ├── Storage.h          # Interfaz del sistema de almacenamiento LittleFS
+│   ├── PhSensor.h         # Driver para sensor de pH
+│   ├── TemperatureSensor.h# Driver para DS18B20 (OneWire)
+│   ├── ODSensor.h         # Driver para Oxígeno Disuelto
+│   ├── TurbiditySensor.h  # Driver Modbus RTU RS485 para Turbidez
+│   ├── GpsSensor.h        # Driver para módulo GPS NEO-6M
+│   ├── RtcSensor.h        # Driver para RTC DS1302
+│   └── Transmission.h     # Interfaz de capa de transmisión
+└── src/                   # Archivos fuente (.cpp)
+    ├── main.cpp           # Punto de entrada, inicialización y tareas FreeRTOS
+    ├── Storage.cpp        # Manejo binario de LittleFS con protección por Mutex
+    └── ...                # Implementación de sensores y periféricos
 ```
 
 ---
 
-## ⚠️ Puntos Críticos de Integración
+## 📍 Mapeo de Pines (Hardware Pinout)
 
-1. **Referencia de Masa (GND Compartido):** Todos los microcontroladores involucrados deben compartir el mismo punto de masa. De lo contrario, el ADC leerá ruido flotante y la señal serie RS485/UART fallará con errores de CRC.
-2. **Nivel Lógico TTL:** Las comunicaciones directas entre puertos UART operan a nivel de 3.3V. No conectar salidas de 5V directamente a las entradas del ESP32.
+Configuración de pines definida en `include/Config.h`:
+
+| Periférico / Módulo | Protocolo / Interfaz | Pin ESP32 | Parámetros Técnicos |
+| :--- | :--- | :--- | :--- |
+| **Sensor de pH** | Analógico (ADC) | `GPIO 34` | Divisor resistivo $R_1=10\text{ k}\Omega$, $R_2=20\text{ k}\Omega$. Pendiente: $-5.70$, Offset: $21.34$. |
+| **Sensor Temp. (DS18B20)** | Digital OneWire | `GPIO 4` | Lectura de temperatura en grados Celsius ($^\circ\text{C}$). |
+| **Oxígeno Disuelto (OD)** | Analógico (ADC) | `GPIO 35` | Relación de conversión: $0\text{--}3.3\text{ V} \rightarrow 0\text{--}20.0\text{ ppm}$. |
+| **GPS NEO-6M** | UART2 Hardware | `RX: GPIO 25`<br>`TX: GPIO 26` | Velocidad: $9600\text{ baud}$. Validación con ventana máxima de $5000\text{ ms}$. |
+| **RTC DS1302** | 3-Wire Bus | `CLK: GPIO 21`<br>`DAT: GPIO 22`<br>`RST: GPIO 23` | Fecha y hora de respaldo para timestamping. |
+| **Turbidez (Modbus RTU)** | UART1 RS485 | `RX: GPIO 19`<br>`TX: GPIO 18` | Velocidad: $9600\text{ baud}$, ID Esclavo: $1$, Registro: `0x0000`, Escalado: $/10.0$. |
+| **Puerto Consola Debug** | UART0 USB | `RX: GPIO 3`<br>`TX: GPIO 1` | Velocidad: $115200\text{ baud}$. |
+
+---
+
+## 💾 Resiliencia y Almacenamiento Offline (*Store-and-Forward*)
+
+El módulo `Storage` utiliza la memoria Flash interna del ESP32 formateada mediante **LittleFS**, evitando la necesidad de pines adicionales de hardware o tarjetas SD externas.
+
+* **Thread-Safety:** Las operaciones de lectura/escritura están protegidas contra condiciones de carrera entre tareas mediante un semáforo Mutex de FreeRTOS (`g_xStorageMutex`).
+* **Formato Binario:** Las mediciones se almacenan serializando directamente la estructura `Measurement` en el archivo `/pending_measurements.bin`.
+* **Capacidad:** Soporta hasta $5000$ registros locales offline (`MAX_OFFLINE_RECORDS`).
+* **Retransmisión por Lotes:** Cuando la conexión se encuentra disponible (`bIsTransmissionConnected() == true`), el sistema envía en tiempo real el dato actual y despacha de forma paulatina hasta $3$ registros históricos pendientes por cada ciclo (`u8ProcessOfflineQueue(3)`), utilizando un archivo temporal `/temp_queue.bin` para reorganizar la cola.
+
+---
+
+## 📋 Estructura de Datos (`Measurement.h`)
+
+```cpp
+struct Measurement {
+    float fPh;                   // Valor de pH
+    float fTemperatureC;         // Temperatura en Celsius (NAN si es inválida)
+    float fTurbidityNtu;         // Turbidez en NTU (NAN si es inválida)
+    float fOxygenPpm;            // Oxígeno Disuelto en ppm
+    double dLatitude;            // Latitud GPS en grados decimales
+    double dLongitude;           // Longitud GPS en grados decimales
+    bool bIsTemperatureValid;    // Indicador de validez de temperatura
+    bool bIsTurbidityValid;      // Indicador de validez de turbidez
+    bool bIsGpsValid;            // Indicador de validez de coordenadas GPS
+    bool bIsDateTimeValid;       // Indicador de validez de fecha/hora RTC
+    char acDateTime[32];         // Cadena formateada de fecha y hora
+};
+```
+
+---
+
+## ⚠️ Requisitos Técnicos y Precauciones de Hardware
+
+1. **Placa Base:** Confirmar que la tarjeta coincida con el pinout de **DOIT ESP32 DEVKIT V1 (30 pines)**.
+2. **Límite de Voltaje ADC:** Los pines analógicos `GPIO 34` y `GPIO 35` no deben recibir tensiones superiores a $3.3\text{ V}$.
+3. **Masa Común:** Todos los circuitos, sensores y transceptores externos deben compartir la misma línea de referencia ($\text{GND}$).
+4. **Adaptación de Niveles RS485:** Si se utiliza un módulo MAX485 alimentado a $5\text{ V}$, se deben adaptar las líneas lógicas de recepción hacia el ESP32 a $3.3\text{ V}$.
+
+---
+
+## 🚀 Compilación y Despliegue
+
+1. Abrir la carpeta del proyecto en **VS Code** con la extensión **PlatformIO** instalada.
+2. Conectar la placa ESP32 mediante cable USB.
+3. Compilar el proyecto ejecutando la tarea **Build** (`Ctrl+Alt+B` o ícono `✓`).
+4. Cargar el firmware a la tarjeta ejecutando la tarea **Upload** (`Ctrl+Alt+U` o ícono `→`).
+5. Abrir el **Monitor Serial** a $115200\text{ baud}$ para visualizar las trazas de depuración de sensores y estado de transmisión.
