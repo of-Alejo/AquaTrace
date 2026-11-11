@@ -16,6 +16,7 @@
 #include "GpsSensor.h"
 #include "RtcSensor.h"
 #include "Transmission.h"
+#include "Storage.h"
 
 // ==========================================
 // VARIABLE GLOBAL DE MEDICIÓN
@@ -154,17 +155,24 @@ static void vTaskSensorSampling(void* pvParameters) {
         // ==================================
         // SOLICITAR TRANSMISIÓN
         // ==================================
-        bSendMeasurement(g_stMeasurement);
+        // ==================================
+        // TRANSMISIÓN Y RESPALDO OFFLINE
+        // ==================================
+        bool bSent = bSendMeasurement(g_stMeasurement);
 
-        // Mostrar estado de conexión
-        Serial.print("TX:");
-        if (bIsTransmissionConnected()) {
-            Serial.println("conectado");
+        if (!bSent || !bIsTransmissionConnected()) {
+            Serial.println("TX: sin conexion -> Guardando medicion en Flash...");
+            bSaveMeasurementOffline(g_stMeasurement);
         } else {
-            Serial.println("sin conexion");
-        }
+            Serial.println("TX: conectado (envio OK)");
 
-        Serial.println("............................................");
+            // Si se restablecio la conexion y existen datos pendientes, despachar un lote
+            uint32_t u32PendingCount = u32GetOfflineCount();
+            if (u32PendingCount > 0) {
+                Serial.printf("Procesando cola offline (%u pendientes)...\n", u32PendingCount);
+                u8ProcessOfflineQueue(3); // Reenvia hasta 3 registros historicos por ciclo
+            }
+        }
     }
 }
 
@@ -174,6 +182,9 @@ static void vTaskSensorSampling(void* pvParameters) {
 
 void setup() {
     Serial.begin(BAUD_CONSOLE);
+    // Inicializar almacenamiento interno en memoria Flash (LittleFS)
+    bInitStorage();
+
     vTaskDelay(pdMS_TO_TICKS(500)); // Espera no bloqueante para inicialización serie
 
     // Inicializar sensores y periféricos
