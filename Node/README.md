@@ -79,6 +79,15 @@ Configuración de pines definida en `include/Config.h`:
 | **Puerto Consola Debug** | UART0 USB | `RX: GPIO 3`<br>`TX: GPIO 1` | Velocidad: $115200\text{ baud}$. |
 
 ---
+
+### 🕒 Sincronización Temporal (RTC DS1302)
+
+El módulo `RTCSensor` gestiona el reloj en tiempo real **DS1302** mediante comunicación serial síncrona de 3 hilos (`ThreeWire`), garantizando marcas de tiempo consistentes incluso en ausencia de señal GPS o conectividad de red.
+
+* **Interfaz y Configuración:** Opera sobre los pines definidos en `Config.h` (`PIN_RTC_DAT`, `PIN_RTC_CLK`, `PIN_RTC_RST`), deshabilitando la protección contra escritura al arrancar (`bInitRtc()`).
+* **Auto-inicialización y Recuperación:** Verifica la integridad del registro temporal (`IsDateTimeValid()`). Si el reloj perdió respaldo de batería o no está corriendo, se inicializa automáticamente con la marca de tiempo de compilación del firmware (`__DATE__`, `__TIME__`) y activa el oscilador.
+* **Estándar ISO 8601:** Expone la fecha y hora local de Colombia en formato estandarizado `YYYY-MM-DDTHH:MM:SS-05:00` (`UTC-5`) mediante `bGetRtcDateTime()`, validando previamente la capacidad del búfer de destino (`>= 26` bytes) para prevenir desbordamientos de memoria.
+
 ### 💾 Resiliencia y Almacenamiento Offline (*Store-and-Forward*)
 
 El módulo `Storage` utiliza la memoria Flash interna del **ESP32-S3** formateada mediante **LittleFS**, eliminando la necesidad de pines adicionales de hardware o tarjetas MicroSD externas propensas a fallos mecánicos y corrosión en entornos fluviales.
