@@ -79,15 +79,14 @@ Configuración de pines definida en `include/Config.h`:
 | **Puerto Consola Debug** | UART0 USB | `RX: GPIO 3`<br>`TX: GPIO 1` | Velocidad: $115200\text{ baud}$. |
 
 ---
+### 💾 Resiliencia y Almacenamiento Offline (*Store-and-Forward*)
 
-## 💾 Resiliencia y Almacenamiento Offline (*Store-and-Forward*)
+El módulo `Storage` utiliza la memoria Flash interna del **ESP32-S3** formateada mediante **LittleFS**, eliminando la necesidad de pines adicionales de hardware o tarjetas MicroSD externas propensas a fallos mecánicos y corrosión en entornos fluviales.
 
-El módulo `Storage` utiliza la memoria Flash interna del ESP32 formateada mediante **LittleFS**, evitando la necesidad de pines adicionales de hardware o tarjetas SD externas.
-
-* **Thread-Safety:** Las operaciones de lectura/escritura están protegidas contra condiciones de carrera entre tareas mediante un semáforo Mutex de FreeRTOS (`g_xStorageMutex`).
-* **Formato Binario:** Las mediciones se almacenan serializando directamente la estructura `Measurement` en el archivo `/pending_measurements.bin`.
-* **Capacidad:** Soporta hasta $5000$ registros locales offline (`MAX_OFFLINE_RECORDS`).
-* **Retransmisión por Lotes:** Cuando la conexión se encuentra disponible (`bIsTransmissionConnected() == true`), el sistema envía en tiempo real el dato actual y despacha de forma paulatina hasta $3$ registros históricos pendientes por cada ciclo (`u8ProcessOfflineQueue(3)`), utilizando un archivo temporal `/temp_queue.bin` para reorganizar la cola.
+* **Thread-Safety:** Las operaciones concurrentes de lectura y escritura entre tareas están protegidas contra condiciones de carrera mediante un semáforo Mutex de FreeRTOS (`g_xStorageMutex`).
+* **Formato Binario Empaquetado:** Las mediciones se persisten serializando directamente la estructura binaria `Measurement` (24 bytes) en el archivo `/pending_measurements.bin`, optimizando el espacio en Flash y el tiempo de escritura.
+* **Capacidad de Retención:** Soporta hasta **5,000 registros locales** sin conexión (`MAX_OFFLINE_RECORDS`), garantizando continuidad operativa ante caídas del enlace inalámbrico.
+* **Retransmisión por Lotes (*Drain Queue*):** Al restablecerse la conectividad (`bIsTransmissionConnected() == true`), el sistema transmite en tiempo real la lectura actual y despacha de forma paulatina hasta **3 registros históricos pendientes por ciclo** mediante `u8ProcessOfflineQueue(3)`, empleando un archivo temporal (`/temp_queue.bin`) para reorganizar la cola de forma atómica sin bloquear el bus SPI ni saturar el canal LoRa.
 
 ---
 
